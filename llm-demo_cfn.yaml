@@ -1,0 +1,434 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  LLM Demo Environment (Ollama + Qwen2.5-Coder) on EC2 GPU instance.
+  Accessible via Session Manager only. No inbound SG rules required.
+
+Parameters:
+
+  PjName:
+    Type: String
+    Description: Project name used as prefix for all resource names.
+    Default: llm-demo
+
+  Owner:
+    Type: String
+    Description: your name
+    Default: your-name
+
+  InstanceType:
+    Type: String
+    Description: >
+      EC2 instance type.
+      Recommended: g5.2xlarge (A10G 24GB) for Qwen2.5-Coder 32B Q4.
+      Fallback:    g4dn.2xlarge (T4 16GB) for Qwen2.5-Coder 14B Q4.
+    Default: g5.2xlarge
+    AllowedValues:
+      - g4dn.xlarge
+      - g4dn.2xlarge
+      - g5.xlarge
+      - g5.2xlarge
+      - g5.4xlarge
+      - g5.12xlarge
+      - p3.2xlarge
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Description: >
+      Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04).
+      Resolved from SSM Parameter Store to always fetch the latest AMI ID.
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block for the VPC.
+    Default: 10.0.0.0/16
+
+  PublicSubnetCidr:
+    Type: String
+    Description: CIDR block for the public subnet.
+    Default: 10.0.1.0/24
+
+  # Specify the AZ where g5 capacity is available.
+  # If one AZ is out of capacity, delete the stack and redeploy
+  # with a different AZ value (ap-northeast-1a / 1c).
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: >
+      AZ to launch the EC2 instance.
+      If capacity is unavailable, redeploy with a different AZ.
+    Default: ap-northeast-1a
+
+  VolumeSize:
+    Type: Number
+    Description: >
+      Root EBS volume size in GB.
+      Breakdown: OS+AMI ~30GB, Qwen 32B Q4 ~20GB, Qwen 14B Q4 ~9GB,
+      Docker+WebUI ~5GB, buffer ~15GB. 100GB is sufficient.
+    Default: 100
+    MinValue: 80
+    MaxValue: 500
+
+Resources:
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-vpc"
+        - Key: Owner
+          Value: !Ref Owner
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-igw"
+        - Key: Owner
+          Value: !Ref Owner
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnetCidr
+      AvailabilityZone: !Ref AvailabilityZone
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-public-subnet"
+        - Key: Owner
+          Value: !Ref Owner
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-public-rtb"
+        - Key: Owner
+          Value: !Ref Owner
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # No inbound rules - access via Session Manager only.
+  # Ollama (11434) and Open WebUI (8080) are reached through
+  # SSM port-forwarding from the local machine.
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${PjName}-ec2-sg"
+      GroupDescription: "LLM demo EC2 SG - no inbound, SSM Session Manager only."
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: "Allow all outbound for model download, apt updates, etc."
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-ec2-sg"
+        - Key: Owner
+          Value: !Ref Owner
+
+  # AmazonSSMManagedInstanceCore provides:
+  #   - Session Manager connection
+  #   - SSM Parameter Store read (used to resolve AMI ID)
+  #   - CloudWatch Logs write (for session logging)
+  # No S3 permissions are granted or required.
+  EC2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${PjName}-ec2-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-ec2-role"
+        - Key: Owner
+          Value: !Ref Owner
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${PjName}-ec2-instance-profile"
+      Roles:
+        - !Ref EC2InstanceRole
+
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      SubnetId: !Ref PublicSubnet
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: !Ref VolumeSize
+            VolumeType: gp3
+            DeleteOnTermination: true
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${PjName}-ec2"
+        - Key: Owner
+          Value: !Ref Owner
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eux
+          exec > /var/log/userdata.log 2>&1
+
+          # --------------------------------------------------
+          # 0. Base setup
+          # --------------------------------------------------
+          export DEBIAN_FRONTEND=noninteractive
+
+          # Wait for unattended-upgrades to release the dpkg lock
+          while fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+            echo "Waiting for apt lock to be released..."
+            sleep 10
+          done
+
+          apt-get update -y
+          apt-get upgrade -y
+          apt-get install -y \
+            curl \
+            git \
+            unzip \
+            jq \
+            htop \
+            nvtop \
+            python3-pip \
+            python3-venv \
+            build-essential
+
+          # --------------------------------------------------
+          # 1. Verify NVIDIA driver (pre-installed in Deep Learning AMI)
+          # --------------------------------------------------
+          nvidia-smi || echo "WARN: nvidia-smi failed. Driver may need reboot."
+
+          # --------------------------------------------------
+          # 2. Docker
+          # --------------------------------------------------
+          if ! command -v docker &> /dev/null; then
+            curl -fsSL https://get.docker.com | bash
+            usermod -aG docker ubuntu
+            systemctl enable docker
+            systemctl start docker
+          fi
+
+          # NVIDIA Container Toolkit - enables GPU access from Docker containers
+          # --batch and --no-tty prevent gpg from trying to open /dev/tty
+          # for passphrase input, which fails in non-interactive UserData context.
+          # Remove keyring file first in case it already exists in the AMI.
+          rm -f /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+          distribution=$(. /etc/os-release; echo $ID$VERSION_ID)
+          curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+            | gpg --batch --no-tty --dearmor \
+              -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+          curl -s -L https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.list \
+            | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+            | tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+          apt-get update -y
+          apt-get install -y nvidia-container-toolkit
+          nvidia-ctk runtime configure --runtime=docker
+          systemctl restart docker
+
+          # --------------------------------------------------
+          # 3. Ollama - install and configure as systemd service
+          # --------------------------------------------------
+          curl -fsSL https://ollama.com/install.sh | bash
+
+          # Override systemd unit: bind all interfaces, set model storage path
+          mkdir -p /etc/systemd/system/ollama.service.d
+          cat > /etc/systemd/system/ollama.service.d/override.conf << 'OVERRIDE'
+          [Service]
+          Environment="OLLAMA_HOST=0.0.0.0:11434"
+          Environment="OLLAMA_MODELS=/opt/ollama/models"
+          Environment="OLLAMA_NUM_PARALLEL=2"
+          Environment="OLLAMA_MAX_LOADED_MODELS=1"
+          OVERRIDE
+
+          mkdir -p /opt/ollama/models
+          chown -R ollama:ollama /opt/ollama 2>/dev/null || true
+
+          systemctl daemon-reload
+          systemctl enable ollama
+          systemctl start ollama
+
+          # Wait for Ollama to become ready (up to 90s)
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:11434/ && break
+            sleep 3
+          done
+
+          # --------------------------------------------------
+          # 4. Pull models
+          #
+          # Primary:  Qwen2.5-Coder 32B Q4_K_M (~20GB)
+          #           Best coding model fitting in A10G 24GB VRAM.
+          #
+          # Secondary: Qwen2.5-Coder 14B Q4_K_M (~9GB)
+          #            Used for tab-autocomplete in IDE extensions.
+          #            Also serves as fallback on smaller instances (g4dn).
+          # --------------------------------------------------
+          sudo -u ollama ollama pull qwen2.5-coder:32b || \
+            ollama pull qwen2.5-coder:32b
+
+          sudo -u ollama ollama pull qwen2.5-coder:14b || \
+            ollama pull qwen2.5-coder:14b
+
+          # --------------------------------------------------
+          # 5. Open WebUI - browser-based chat UI for Ollama
+          #    Reach via SSM port-forward -> http://localhost:8080
+          #    Note: pulls image from GitHub Container Registry (ghcr.io).
+          #    Outbound internet access via IGW is required.
+          # --------------------------------------------------
+          docker run -d \
+            --name open-webui \
+            --restart always \
+            --network host \
+            -e OLLAMA_BASE_URL=http://localhost:11434 \
+            -v open-webui:/app/backend/data \
+            ghcr.io/open-webui/open-webui:main
+
+          # --------------------------------------------------
+          # 6. Sample Continue config (stored on EC2 for reference)
+          #
+          #    To use from your LOCAL machine with VS Code + Continue:
+          #      1. Run the OllamaPortForwardCommand from Outputs.
+          #      2. Copy this file to your local machine:
+          #           Mac/Linux : ~/.continue/config.json
+          #           Windows   : %USERPROFILE%\.continue\config.json
+          #      3. Keep apiBase as http://localhost:11434
+          #         (port-forward makes it point to this EC2 instance).
+          # --------------------------------------------------
+          mkdir -p /home/ubuntu/.continue
+          cat > /home/ubuntu/.continue/config.json << 'CONTINUE_CFG'
+          {
+            "models": [
+              {
+                "title": "Qwen2.5-Coder 32B (Self-hosted)",
+                "provider": "ollama",
+                "model": "qwen2.5-coder:32b",
+                "apiBase": "http://localhost:11434",
+                "contextLength": 16384,
+                "systemMessage": "You are an expert software engineer. Follow the project rules defined in CLAUDE.md if present in the workspace."
+              }
+            ],
+            "tabAutocompleteModel": {
+              "title": "Qwen2.5-Coder 14B (autocomplete)",
+              "provider": "ollama",
+              "model": "qwen2.5-coder:14b",
+              "apiBase": "http://localhost:11434"
+            },
+            "contextProviders": [
+              { "name": "file",     "params": {} },
+              { "name": "codebase", "params": {} },
+              { "name": "diff",     "params": {} }
+            ]
+          }
+          CONTINUE_CFG
+          chown -R ubuntu:ubuntu /home/ubuntu/.continue
+
+          # --------------------------------------------------
+          # 7. Ensure SSM Agent is running
+          #    Deep Learning AMI installs SSM Agent via snap.
+          #    Wait for any in-progress snap auto-refresh to complete
+          #    before starting the agent.
+          # --------------------------------------------------
+          for i in $(seq 1 20); do
+            snap start amazon-ssm-agent && break || true
+            echo "Waiting for snap auto-refresh to complete... ($i)"
+            sleep 15
+          done
+
+          # --------------------------------------------------
+          # 8. Done
+          # --------------------------------------------------
+          echo "===== UserData completed: $(date) =====" >> /var/log/userdata.log
+          echo "Ollama API : http://localhost:11434"      >> /var/log/userdata.log
+          echo "Open WebUI : http://localhost:8080"       >> /var/log/userdata.log
+          echo "Models     : qwen2.5-coder:32b, qwen2.5-coder:14b" >> /var/log/userdata.log
+
+Outputs:
+
+  VPCId:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${PjName}-vpc-id"
+
+  PublicSubnetId:
+    Description: Public Subnet ID
+    Value: !Ref PublicSubnet
+    Export:
+      Name: !Sub "${PjName}-public-subnet-id"
+
+  EC2InstanceId:
+    Description: EC2 Instance ID
+    Value: !Ref EC2Instance
+    Export:
+      Name: !Sub "${PjName}-ec2-instance-id"
+
+  EC2InstancePrivateIp:
+    Description: EC2 Instance Private IP address
+    Value: !GetAtt EC2Instance.PrivateIp
+
+  WebUIPortForwardCommand:
+    Description: >
+      Run this on your LOCAL machine to access Open WebUI at http://localhost:8080
+    Value: !Sub >
+      aws ssm start-session
+      --target ${EC2Instance}
+      --document-name AWS-StartPortForwardingSession
+      --parameters '{"portNumber":["8080"],"localPortNumber":["8080"]}'
+
+  OllamaPortForwardCommand:
+    Description: >
+      Run this on your LOCAL machine to connect IDE extensions (Continue/Cursor)
+      to Ollama API at http://localhost:11434
+    Value: !Sub >
+      aws ssm start-session
+      --target ${EC2Instance}
+      --document-name AWS-StartPortForwardingSession
+      --parameters '{"portNumber":["11434"],"localPortNumber":["11434"]}'
+
+  UserDataLogCommand:
+    Description: >
+      After connecting via Session Manager, run this to check UserData progress.
+      Model download (Qwen 32B ~20GB) takes 20-40 min after stack creation.
+    Value: "sudo tail -f /var/log/userdata.log"
